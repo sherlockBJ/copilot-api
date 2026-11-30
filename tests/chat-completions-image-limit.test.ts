@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { Hono } from "hono"
 
-import { limitChatCompletionsPromptImages } from "~/lib/chat-completions-images"
+import {
+  COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
+  fitChatCompletionsPayloadToRequestLimits,
+  limitChatCompletionsPromptImages,
+} from "~/lib/chat-completions-images"
 import { state } from "~/lib/state"
 import { closeUsageStore } from "~/lib/token-usage"
 import type {
@@ -233,6 +237,252 @@ describe("limitChatCompletionsPromptImages", () => {
         text: "[omitted image: model text-only-model does not accept image inputs]",
       },
     ])
+  })
+})
+
+describe("fitChatCompletionsPayloadToRequestLimits", () => {
+  test("omits individual oversized base64 images before enforcing max_prompt_images", () => {
+    const exactBytesUrl = `data:image/png;base64,${Buffer.alloc(1024, 7).toString("base64")}`
+    const overBytesUrl = `data:image/png;base64,${Buffer.alloc(1025, 9).toString("base64")}`
+    const remoteUrl = "https://example.com/diagram.png"
+    const rawTextDataUrl = "data:image/svg+xml,<svg></svg>"
+
+    const payload: ChatCompletionsPayload = {
+      model: "gemini-4-carbon",
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "image_url",
+              image_url: { url: overBytesUrl },
+              cache_control: { type: "ephemeral" },
+            },
+            { type: "image_url", image_url: { url: exactBytesUrl } },
+            { type: "image_url", image_url: { url: remoteUrl } },
+            { type: "image_url", image_url: { url: rawTextDataUrl } },
+          ],
+        },
+      ],
+    }
+
+    // 4 images initially, 1 exceeds maxPromptImageSize=1024 -> 3 remain, which fits maxPromptImages=3!
+    const summary = fitChatCompletionsPayloadToRequestLimits(payload, {
+      maxPromptImageSize: 1024,
+      maxPromptImages: 3,
+    })
+
+    expect(summary.omittedOversizedImages).toBe(1)
+    expect(summary.omittedExcessImages).toBe(0)
+    expect(summary.omittedBudgetAttachments).toBe(0)
+    expect(countImageParts(payload.messages)).toEqual([
+      exactBytesUrl,
+      remoteUrl,
+      rawTextDataUrl,
+    ])
+    expect((payload.messages[0].content as Array<ContentPart>)[0]).toEqual({
+      type: "text",
+      text: "[omitted image: image size (1025 bytes) exceeds model gemini-4-carbon limit of 1024 bytes]",
+      cache_control: { type: "ephemeral" },
+    })
+  })
+
+  test("evicts oldest images and file attachments when <= max_prompt_images still exceeds maxRequestBytes", () => {
+    const makeLargeDataUrl = (tag: string, byteCount: number): string => {
+      const buf = Buffer.alloc(byteCount, tag.charCodeAt(0))
+      return `data:image/png;base64,${buf.toString("base64")}`
+    }
+
+    const urls = Array.from({ length: 10 }, (_, idx) =>
+      makeLargeDataUrl(String.fromCharCode(65 + idx), 450_000),
+    )
+    const pdfData = `data:application/pdf;base64,${Buffer.alloc(300_000, 0x50).toString("base64")}`
+
+    const payload: ChatCompletionsPayload = {
+      model: "gemini-4-carbon",
+      messages: [
+        { role: "system", content: "system instructions" },
+        {
+          role: "user",
+          content: [
+            {
+              type: "file",
+              file: { file_data: pdfData, filename: "spec.pdf" },
+              cache_control: { type: "ephemeral" },
+            },
+          ],
+        },
+        ...urls.map(
+          (url, idx): Message => ({
+            role: "user",
+            content: [
+              { type: "text", text: `screenshot ${idx}` },
+              { type: "image_url", image_url: { url } },
+            ],
+          }),
+        ),
+      ],
+    }
+
+    const rawBytesBefore = Buffer.byteLength(JSON.stringify(payload), "utf8")
+    expect(rawBytesBefore).toBeGreaterThan(
+      COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
+    )
+
+    const summary = fitChatCompletionsPayloadToRequestLimits(payload, {
+      maxPromptImageSize: 3_145_728,
+      maxPromptImages: 10,
+      maxRequestBytes: COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
+    })
+
+    const rawBytesAfter = Buffer.byteLength(JSON.stringify(payload), "utf8")
+    expect(rawBytesAfter).toBe(summary.finalRequestBytes)
+    expect(rawBytesAfter).toBeLessThanOrEqual(
+      COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
+    )
+    expect(summary.omittedOversizedImages).toBe(0)
+    expect(summary.omittedExcessImages).toBe(0)
+    expect(summary.omittedBudgetAttachments).toBeGreaterThanOrEqual(2)
+    expect(summary.truncatedMessages).toBe(0)
+
+    // Oldest PDF and earliest screenshot(s) evicted; newest screenshots intact.
+    expect((payload.messages[1].content as Array<ContentPart>)[0]).toEqual({
+      type: "text",
+      text: "[omitted earlier file attachment to keep request body within the Chat Completions size limit]",
+      cache_control: { type: "ephemeral" },
+    })
+    const remainingUrls = countImageParts(payload.messages)
+    expect(remainingUrls.length).toBeGreaterThanOrEqual(7)
+    expect(remainingUrls.at(-1)).toBe(urls.at(-1))
+  })
+
+  test("skips replacing tiny images whose placeholder would increase byte length and truncates older tool outputs cleanly", () => {
+    const tinyImagePart: ImagePart = {
+      type: "image_url",
+      image_url: { url: "data:image/gif;base64,R0lGODlhAQABAAAAACw=" },
+    }
+    // Include surrogate pairs (emoji) right around the 512-char head boundary.
+    const surrogateHeavyOutput =
+      "A".repeat(511) + "🚀".repeat(600) + "TAIL_MARKER_END"
+
+    const payload: ChatCompletionsPayload = {
+      model: "gemini-4-carbon",
+      messages: [
+        { role: "system", content: "keep full system instructions intact" },
+        { role: "user", content: [tinyImagePart] },
+        {
+          role: "assistant",
+          content: "",
+          reasoning_opaque: "OPAQUE_THOUGHT_SIGNATURE_MUST_STAY",
+          tool_calls: [
+            {
+              id: "call_1",
+              type: "function",
+              function: { name: "exec_command", arguments: '{"cmd":"ls"}' },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          tool_call_id: "call_1",
+          content: surrogateHeavyOutput,
+        },
+        {
+          role: "user",
+          content: "ACTIVE_USER_PROMPT_MUST_NOT_BE_TRUNCATED",
+        },
+      ],
+    }
+
+    const summary = fitChatCompletionsPayloadToRequestLimits(payload, {
+      maxPromptImages: 10,
+      maxRequestBytes: 2_200,
+    })
+
+    const serialized = JSON.stringify(payload)
+    expect(Buffer.byteLength(serialized, "utf8")).toBeLessThanOrEqual(2_200)
+    expect(summary.omittedBudgetAttachments).toBe(0)
+    expect(summary.truncatedMessages).toBe(1)
+    // Surrogate safety: no lone surrogates (U+FFFD when round-tripped through UTF-8).
+    expect(Buffer.from(serialized, "utf8").toString("utf8")).not.toContain(
+      "\uFFFD",
+    )
+    expect(payload.messages[0].content).toBe(
+      "keep full system instructions intact",
+    )
+    expect(payload.messages[2].reasoning_opaque).toBe(
+      "OPAQUE_THOUGHT_SIGNATURE_MUST_STAY",
+    )
+    expect(payload.messages[3].content).toContain("TAIL_MARKER_END")
+    expect(payload.messages[4].content).toBe(
+      "ACTIVE_USER_PROMPT_MUST_NOT_BE_TRUNCATED",
+    )
+  })
+
+  test("falls back to minimal omission markers in pass 2 when head/tail previews still exceed tight budget", () => {
+    const payload: ChatCompletionsPayload = {
+      model: "gemini-4-carbon",
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "tool", tool_call_id: "c1", content: "X".repeat(2_000) },
+        { role: "tool", tool_call_id: "c2", content: "Y".repeat(2_000) },
+        { role: "user", content: "summarize" },
+      ],
+    }
+
+    const summary = fitChatCompletionsPayloadToRequestLimits(payload, {
+      maxRequestBytes: 600,
+    })
+
+    expect(summary.finalRequestBytes).toBeLessThanOrEqual(600)
+    expect(summary.truncatedMessages).toBe(2)
+    expect(payload.messages[1].content).toBe(
+      "[omitted earlier content to fit Chat Completions request size limit]",
+    )
+    expect(payload.messages[3].content).toBe("summarize")
+  })
+
+  test("truncates array-based text parts on moved tool-result user messages and active tool outputs when needed", () => {
+    const payload: ChatCompletionsPayload = {
+      model: "gemini-4-carbon",
+      messages: [
+        { role: "system", content: "sys" },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Tool result for call_prev:" },
+            { type: "text", text: "M".repeat(2_000) },
+          ],
+        },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call_active",
+              type: "function",
+              function: { name: "exec_command", arguments: "{}" },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          tool_call_id: "call_active",
+          content: [{ type: "text", text: "Z".repeat(2_000) }],
+        },
+      ],
+    }
+
+    const summary = fitChatCompletionsPayloadToRequestLimits(payload, {
+      maxRequestBytes: 900,
+    })
+
+    expect(summary.finalRequestBytes).toBeLessThanOrEqual(900)
+    expect(summary.truncatedMessages).toBe(2)
+    expect((payload.messages[1].content as Array<ContentPart>)[0]).toEqual({
+      type: "text",
+      text: "Tool result for call_prev:",
+    })
   })
 })
 
@@ -508,5 +758,203 @@ describe("Chat Completions prompt image limiting across gateway routes", () => {
         "copilot-vision-request"
       ],
     ).toBe("true")
+  })
+
+  test("top-level /v1/chat/completions trims oversized individual images and over-budget payloads", async () => {
+    const smallLimitModel = createGeminiCarbonModel(10)
+    smallLimitModel.capabilities.limits.vision!.max_prompt_image_size = 512
+    state.models = {
+      object: "list",
+      data: [smallLimitModel],
+    }
+
+    const fetchMock = mock(
+      (_url: string | URL | Request, _init?: RequestInit) =>
+        Promise.resolve(
+          Response.json({
+            id: "chatcmpl-size",
+            object: "chat.completion",
+            created: 0,
+            model: "gemini-4-carbon",
+            choices: [
+              {
+                index: 0,
+                message: { role: "assistant", content: "size ok" },
+                logprobs: null,
+                finish_reason: "stop",
+              },
+            ],
+          }),
+        ),
+    )
+    ;(globalThis as unknown as { fetch: typeof fetch }).fetch =
+      fetchMock as unknown as typeof fetch
+
+    const app = new Hono()
+    app.route("/v1/chat/completions", completionRoutes)
+
+    const overPerImageUrl = `data:image/png;base64,${Buffer.alloc(1024, 3).toString("base64")}`
+    const response = await app.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-carbon",
+        stream: false,
+        messages: [
+          { role: "system", content: "sys" },
+          {
+            role: "tool",
+            tool_call_id: "c_big",
+            content: "T".repeat(COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES),
+          },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "check" },
+              { type: "image_url", image_url: { url: overPerImageUrl } },
+            ],
+          },
+        ],
+      }),
+    })
+
+    expect(response.status).toBe(200)
+    const [, init] = fetchMock.mock.calls[0]
+    const rawBody = (init as RequestInit).body as string
+    expect(Buffer.byteLength(rawBody, "utf8")).toBeLessThanOrEqual(
+      COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
+    )
+    expect(rawBody).toContain(
+      "exceeds model gemini-4-carbon limit of 512 bytes",
+    )
+  })
+
+  test("Codex /v1/responses -> Messages fallback -> Chat Completions trims <=10 large screenshots to avoid upstream HTTP 413", async () => {
+    state.models = {
+      object: "list",
+      data: [createGeminiCarbonModel(10)],
+    }
+
+    let forwardedBytes = 0
+    let capturedUpstreamPayload: ChatCompletionsPayload | null = null
+    messagesApiFlowDependencies.createChatCompletions = mock(
+      (payload: ChatCompletionsPayload): Promise<ChatCompletionResponse> => {
+        forwardedBytes = Buffer.byteLength(JSON.stringify(payload), "utf8")
+        if (forwardedBytes > 5 * 1024 * 1024) {
+          throw new Error(`Simulated upstream 413: ${forwardedBytes} bytes`)
+        }
+        capturedUpstreamPayload = payload
+        return Promise.resolve({
+          id: "chatcmpl-budget-ok",
+          object: "chat.completion",
+          created: 0,
+          model: payload.model,
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content: "Budget trimmed cleanly",
+              },
+              logprobs: null,
+              finish_reason: "stop",
+            },
+          ],
+        })
+      },
+    )
+
+    const app = new Hono()
+    app.route("/v1/responses", responsesRoutes)
+
+    const input: Array<Record<string, unknown>> = [
+      {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "Audit UI screenshots" }],
+      },
+    ]
+    // 10 screenshots of 450 KB raw (~600 KB base64 each -> ~6 MB total JSON, yet count == 10 <= max_prompt_images).
+    for (let i = 0; i < 10; i++) {
+      const callId = `call_shot_${i}`
+      const url = `data:image/png;base64,${Buffer.alloc(450_000, i + 1).toString("base64")}`
+      input.push({
+        type: "function_call",
+        id: `fc_shot_${i}`,
+        call_id: callId,
+        name: "view_image",
+        arguments: JSON.stringify({ path: `/tmp/ui_${i}.png` }),
+      })
+      input.push({
+        type: "function_call_output",
+        call_id: callId,
+        output: [{ type: "input_image", image_url: url }],
+      })
+    }
+
+    const response = await app.request("/v1/responses", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "codex-tui/0.169.0",
+      },
+      body: JSON.stringify({
+        model: "gemini-4-carbon",
+        stream: false,
+        input,
+      }),
+    })
+
+    expect(response.status).toBe(200)
+    expect(forwardedBytes).toBeLessThanOrEqual(
+      COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
+    )
+    expect(countImageParts(capturedUpstreamPayload!.messages).length).toBe(8)
+  })
+
+  test("Codex /v1/responses route normalizes residual upstream HTTP 413 into 400 context_length_exceeded", async () => {
+    state.models = {
+      object: "list",
+      data: [createGeminiCarbonModel(10)],
+    }
+
+    const { HTTPError } = await import("~/lib/error")
+    messagesApiFlowDependencies.createChatCompletions = mock(() =>
+      Promise.reject(
+        new HTTPError(
+          "Failed to create chat completions",
+          new Response("Request Entity Too Large", {
+            status: 413,
+            headers: { "x-request-id": "req-route-413" },
+          }),
+        ),
+      ),
+    )
+
+    const app = new Hono()
+    app.route("/v1/responses", responsesRoutes)
+
+    const response = await app.request("/v1/responses", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "codex-tui/0.169.0",
+      },
+      body: JSON.stringify({
+        model: "gemini-4-carbon",
+        stream: true,
+        input: [{ type: "message", role: "user", content: "huge single turn" }],
+      }),
+    })
+
+    expect(response.status).toBe(400)
+    expect(response.headers.get("x-request-id")).toBe("req-route-413")
+    expect(await response.json()).toEqual({
+      error: {
+        message: "Request Entity Too Large",
+        type: "invalid_request_error",
+        code: "context_length_exceeded",
+      },
+    })
   })
 })

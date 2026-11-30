@@ -1,6 +1,6 @@
 import { Hono } from "hono"
 
-import { forwardError } from "~/lib/error"
+import { forwardResponsesError } from "~/lib/error"
 import { setPluginRequestModel } from "~/lib/request-events"
 import type { ResponsesPayload } from "~/lib/types/responses"
 import { zstdDecompressionMiddleware } from "~/lib/zstd-request"
@@ -18,6 +18,6 @@ providerResponsesRoutes.post("/", async (c) => {
     setPluginRequestModel(payload.model)
     return await handleProviderResponsesForProvider(c, { payload, provider })
   } catch (error) {
-    return await forwardError(c, error)
+    return await forwardResponsesError(c, error)
   }
 })

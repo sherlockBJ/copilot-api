@@ -3,6 +3,7 @@ import { Hono } from "hono"
 
 import {
   forwardError,
+  forwardResponsesError,
   HTTPError,
   UpstreamHeadersTimeoutError,
   UpstreamStreamInactivityTimeoutError,
@@ -16,6 +17,12 @@ const forward = (error: unknown, signal?: AbortSignal) => {
 
 const forwardHttp = (response: Response) =>
   forward(new HTTPError("Upstream request failed", response))
+
+const forwardResponses = (error: unknown, signal?: AbortSignal) => {
+  const app = new Hono()
+  app.post("/v1/responses", (c) => forwardResponsesError(c, error))
+  return app.request("/v1/responses", { method: "POST", signal })
+}
 
 describe("upstream error forwarding", () => {
   test.each([
@@ -156,5 +163,86 @@ describe("upstream error forwarding", () => {
     expect(await response.json()).toEqual({
       error: { message: "Unexpected failure", type: "error" },
     })
+  })
+
+  test("unwraps Undici TypeError wrapping HTTPError", async () => {
+    const wrapped = new TypeError("fetch failed", {
+      cause: new HTTPError(
+        "Failed to create chat completions",
+        new Response("Bad Gateway", {
+          status: 502,
+          headers: { "x-request-id": "req-undici-502" },
+        }),
+      ),
+    })
+
+    const response = await forward(wrapped)
+    expect(response.status).toBe(502)
+    expect(response.headers.get("x-request-id")).toBe("req-undici-502")
+    expect(await response.json()).toEqual({
+      error: { message: "Bad Gateway", type: "error" },
+    })
+  })
+
+  test("normalizes upstream HTTP 413 on Responses routes to 400 context_length_exceeded while preserving diagnostic headers", async () => {
+    const plainResponse = await forwardResponses(
+      new HTTPError(
+        "Failed to create chat completions",
+        new Response("Request Entity Too Large", {
+          status: 413,
+          headers: {
+            "x-request-id": "req-413-plain",
+            "set-cookie": "secret=1",
+          },
+        }),
+      ),
+    )
+
+    expect(plainResponse.status).toBe(400)
+    expect(plainResponse.headers.get("x-request-id")).toBe("req-413-plain")
+    expect(plainResponse.headers.get("set-cookie")).toBeNull()
+    expect(await plainResponse.json()).toEqual({
+      error: {
+        message: "Request Entity Too Large",
+        type: "invalid_request_error",
+        code: "context_length_exceeded",
+      },
+    })
+
+    const jsonWrapped = new TypeError("fetch failed", {
+      cause: new HTTPError(
+        "Failed to create responses",
+        Response.json(
+          {
+            error: {
+              message: "Payload exceeds 5 MiB gateway limit",
+              code: "request_too_large",
+            },
+          },
+          {
+            status: 413,
+            headers: { "x-oai-request-id": "oai-413-json" },
+          },
+        ),
+      ),
+    })
+    const structuredResponse = await forwardResponses(jsonWrapped)
+    expect(structuredResponse.status).toBe(400)
+    expect(structuredResponse.headers.get("x-oai-request-id")).toBe(
+      "oai-413-json",
+    )
+    expect(await structuredResponse.json()).toEqual({
+      error: {
+        message: "Payload exceeds 5 MiB gateway limit",
+        type: "invalid_request_error",
+        code: "context_length_exceeded",
+      },
+    })
+
+    // Non-Responses routes keep raw HTTP 413 status.
+    const nonResponses413 = await forwardHttp(
+      new Response("Request Entity Too Large", { status: 413 }),
+    )
+    expect(nonResponses413.status).toBe(413)
   })
 })
