@@ -133,6 +133,7 @@ export const limitChatCompletionsPromptImages = (
     typeof maxPromptImages !== "number"
     || !Number.isInteger(maxPromptImages)
     || maxPromptImages < 0
+    || !isObjectRecord(payload)
     || !Array.isArray(payload.messages)
   ) {
     return 0
@@ -154,7 +155,7 @@ export const fitChatCompletionsPayloadToRequestLimits = (
 ): ChatCompletionsPayloadTrimSummary => {
   const maxRequestBytes =
     limits.maxRequestBytes ?? COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES
-  if (!Array.isArray(payload.messages)) {
+  if (!isObjectRecord(payload) || !Array.isArray(payload.messages)) {
     return {
       omittedOversizedImages: 0,
       omittedExcessImages: 0,
@@ -243,7 +244,15 @@ const omitOversizedPromptImages = (
   for (const { messageIndex, partIndex, part } of collectImagePartLocations(
     editor.messages,
   )) {
-    const decodedBytes = getDataUrlDecodedByteLength(part.image_url.url)
+    const rawUrl =
+      isObjectRecord(part.image_url) && typeof part.image_url.url === "string" ?
+        part.image_url.url
+      : undefined
+    if (rawUrl === undefined) {
+      continue
+    }
+
+    const decodedBytes = getDataUrlDecodedByteLength(rawUrl)
     if (decodedBytes === undefined || decodedBytes <= maxPromptImageSize) {
       continue
     }
@@ -381,6 +390,9 @@ const selectTextTruncationCandidateIndices = (
   const activeToolIndices: Array<number> = []
 
   for (const [index, message] of messages.entries()) {
+    if (!isObjectRecord(message)) {
+      continue
+    }
     if (message.role === "system" || message.role === "developer") {
       continue
     }
@@ -413,14 +425,16 @@ const findActiveTailStartIndex = (messages: Array<Message>): number => {
   const lastIndex = messages.length - 1
   const lastMessage = messages[lastIndex]
   if (
-    lastMessage.role === "user"
+    isObjectRecord(lastMessage)
+    && lastMessage.role === "user"
     && !isMovedToolResultUserMessage(lastMessage)
   ) {
     return lastIndex
   }
 
   for (let index = lastIndex; index >= 0; index--) {
-    if (messages[index].role === "assistant") {
+    const candidate = messages[index]
+    if (isObjectRecord(candidate) && candidate.role === "assistant") {
       return Math.min(lastIndex, index + 1)
     }
   }
@@ -429,13 +443,17 @@ const findActiveTailStartIndex = (messages: Array<Message>): number => {
 }
 
 const isMovedToolResultUserMessage = (message: Message): boolean => {
-  if (message.role !== "user" || !Array.isArray(message.content)) {
+  if (
+    !isObjectRecord(message)
+    || message.role !== "user"
+    || !Array.isArray(message.content)
+  ) {
     return false
   }
 
   const firstPart = message.content[0]
   return (
-    firstPart?.type === "text"
+    isTextContentPart(firstPart)
     && firstPart.text.startsWith(MOVED_TOOL_RESULT_PREFIX)
   )
 }
@@ -447,6 +465,10 @@ const truncateSingleMessageContent = (
   neededBytes: number,
   allowPreview: boolean,
 ): number => {
+  if (!isObjectRecord(message)) {
+    return 0
+  }
+
   if (typeof message.content === "string") {
     const shrunk = shrinkTextForBudget(
       message.content,
@@ -469,7 +491,7 @@ const truncateSingleMessageContent = (
     if (totalSaved >= neededBytes) {
       break
     }
-    if (part.type !== "text") {
+    if (!isTextContentPart(part)) {
       continue
     }
 
@@ -559,7 +581,7 @@ const collectImagePartLocations = (
   const locations: Array<ImagePartLocation> = []
 
   for (const [messageIndex, message] of messages.entries()) {
-    if (!Array.isArray(message.content)) {
+    if (!isObjectRecord(message) || !Array.isArray(message.content)) {
       continue
     }
 
@@ -579,7 +601,7 @@ const collectAttachmentPartLocations = (
   const locations: Array<AttachmentPartLocation> = []
 
   for (const [messageIndex, message] of messages.entries()) {
-    if (!Array.isArray(message.content)) {
+    if (!isObjectRecord(message) || !Array.isArray(message.content)) {
       continue
     }
 
@@ -593,11 +615,17 @@ const collectAttachmentPartLocations = (
   return locations
 }
 
-const isImageContentPart = (part: ContentPart): part is ImagePart =>
-  typeof part === "object" && part !== null && part.type === "image_url"
+const isObjectRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null
 
-const isFileContentPart = (part: ContentPart): part is FilePart =>
-  typeof part === "object" && part !== null && part.type === "file"
+const isTextContentPart = (part: unknown): part is TextPart =>
+  isObjectRecord(part) && part.type === "text" && typeof part.text === "string"
+
+const isImageContentPart = (part: unknown): part is ImagePart =>
+  isObjectRecord(part) && part.type === "image_url"
+
+const isFileContentPart = (part: unknown): part is FilePart =>
+  isObjectRecord(part) && part.type === "file"
 
 const getDataUrlDecodedByteLength = (url: string): number | undefined => {
   if (!url.startsWith(DATA_URL_PREFIX)) {
@@ -625,7 +653,7 @@ const getDataUrlDecodedByteLength = (url: string): number | undefined => {
 }
 
 const getJsonUtf8Bytes = (value: unknown): number =>
-  Buffer.byteLength(JSON.stringify(value), "utf8")
+  Buffer.byteLength(JSON.stringify(value) ?? "", "utf8")
 
 const createOversizedPromptImagePart = (
   part: ImagePart,

@@ -484,6 +484,47 @@ describe("fitChatCompletionsPayloadToRequestLimits", () => {
       text: "Tool result for call_prev:",
     })
   })
+
+  test("tolerates malformed untrusted image_url, text, and null message/part entries without throwing", () => {
+    const malformedPayload = {
+      model: "gemini-4-carbon",
+      messages: [
+        null,
+        {
+          role: "user",
+          content: [
+            null,
+            { type: "image_url", url: "https://example.com/misplaced.png" },
+            { type: "image_url", image_url: {} },
+            { type: "text" },
+          ],
+        },
+        {
+          role: "tool",
+          tool_call_id: "call_malformed",
+          content: [
+            null,
+            { type: "text" },
+            { type: "text", text: "V".repeat(2_000) },
+          ],
+        },
+        {
+          role: "user",
+          content: [{ type: "text" }],
+        },
+      ],
+    } as unknown as ChatCompletionsPayload
+
+    const summary = fitChatCompletionsPayloadToRequestLimits(malformedPayload, {
+      maxPromptImageSize: 1024,
+      maxPromptImages: 10,
+      maxRequestBytes: 700,
+    })
+
+    expect(summary.omittedOversizedImages).toBe(0)
+    expect(summary.truncatedMessages).toBe(1)
+    expect(summary.finalRequestBytes).toBeLessThanOrEqual(700)
+  })
 })
 
 describe("Chat Completions prompt image limiting across gateway routes", () => {
@@ -827,6 +868,65 @@ describe("Chat Completions prompt image limiting across gateway routes", () => {
     expect(rawBody).toContain(
       "exceeds model gemini-4-carbon limit of 512 bytes",
     )
+  })
+
+  test("top-level /v1/chat/completions forwards malformed image_url and text blocks to upstream instead of throwing HTTP 500", async () => {
+    state.models = {
+      object: "list",
+      data: [createGeminiCarbonModel(10)],
+    }
+
+    const fetchMock = mock(() =>
+      Promise.resolve(
+        Response.json(
+          {
+            error: {
+              message: "Invalid message content part",
+              type: "invalid_request_error",
+            },
+          },
+          { status: 400 },
+        ),
+      ),
+    )
+    ;(globalThis as unknown as { fetch: typeof fetch }).fetch =
+      fetchMock as unknown as typeof fetch
+
+    const app = new Hono()
+    app.route("/v1/chat/completions", completionRoutes)
+
+    const response = await app.request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-carbon",
+        stream: false,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text" },
+              { type: "image_url", url: "https://example.com/a.png" },
+              { type: "image_url", image_url: {} },
+            ],
+          },
+          {
+            role: "tool",
+            tool_call_id: "c_over",
+            content: "Q".repeat(COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES),
+          },
+        ],
+      }),
+    })
+
+    expect(response.status).toBe(400)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(await response.json()).toEqual({
+      error: {
+        message: "Invalid message content part",
+        type: "invalid_request_error",
+      },
+    })
   })
 
   test("Codex /v1/responses -> Messages fallback -> Chat Completions trims <=10 large screenshots to avoid upstream HTTP 413", async () => {
