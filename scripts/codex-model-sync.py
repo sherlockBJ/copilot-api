@@ -30,7 +30,9 @@ class SyncError(Exception):
 
 
 EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
-COPILOT_BRIDGED_MODELS = ("gemini-4-carbon",)
+RESPONSES_ENDPOINTS = {"/responses", "/v1/responses"}
+COPILOT_BRIDGED_ENDPOINTS = {"/chat/completions", "/v1/chat/completions", "/messages", "/v1/messages"}
+COPILOT_PROVIDER_IDS = {"copilot-api", "copilot_api"}
 SHELL_BEGIN = "# >>> codex provider model sync >>>"
 SHELL_END = "# <<< codex provider model sync <<<"
 MAINTENANCE = {
@@ -142,8 +144,12 @@ def fetch_copilot_bridges(request, executable):
              if key != "client_version"]
     query.append(("client_version", version))
     url = parts._replace(query=urllib.parse.urlencode(query)).geturl()
-    headers = dict(request.header_items())
+    headers = {
+        key: value for key, value in request.header_items()
+        if key.lower() not in {"user-agent", "x-full-model-catalog"}
+    }
     headers["User-Agent"] = f"codex_cli_rs/{version}"
+    headers["X-Full-Model-Catalog"] = "true"
     with open_provider_url(urllib.request.Request(url, headers=headers), timeout=8) as response:
         payload = json.load(response)
     if isinstance(payload, dict) and payload.get("has_more") is not True:
@@ -179,23 +185,29 @@ def build_catalog(provider_models, bundled, configured_effort=None, *, discover_
             raise SyncError("Provider model supports metadata must be an object.")
         policy = raw.get("policy") or {}
         endpoints = raw.get("supported_endpoints") or []
-        if not isinstance(policy, dict) or not isinstance(endpoints, list):
+        if (
+            not isinstance(policy, dict)
+            or not isinstance(endpoints, list)
+            or not all(isinstance(endpoint, str) for endpoint in endpoints)
+        ):
             raise SyncError("Provider model policy or endpoint metadata is malformed.")
         if (raw.get("model_picker_enabled") is False
                 or policy.get("state") in {"disabled", "blocked"}
                 or caps.get("type", "chat") != "chat"
                 or supports.get("tool_calls") is not True):
             continue
-        uses_bridge = "/responses" not in endpoints
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise SyncError("Provider returned an empty or duplicate model ID.")
+        uses_bridge = not any(endpoint in RESPONSES_ENDPOINTS for endpoint in endpoints)
         if uses_bridge:
-            if (discover_responses_bridges is None or model_id not in COPILOT_BRIDGED_MODELS
-                    or "/chat/completions" not in endpoints):
+            if (discover_responses_bridges is None
+                    or not any(endpoint in COPILOT_BRIDGED_ENDPOINTS for endpoint in endpoints)):
                 continue
             if responses_bridges is None:
                 responses_bridges = discover_responses_bridges()
             if model_id not in responses_bridges:
                 continue
-        if not isinstance(model_id, str) or not model_id.strip() or model_id in seen:
+        if model_id in seen:
             raise SyncError("Provider returned an empty or duplicate model ID.")
         seen.add(model_id)
         model = copy.deepcopy(templates.get(model_id, fallback))
@@ -288,7 +300,7 @@ def sync(config_path, output, executable):
     provider_models = fetch_models(request)
     bundled = native(executable, ["debug", "models", "--bundled"])
     discover = (partial(fetch_copilot_bridges, request, executable)
-                if config.get("model_provider") == "copilot-api" else None)
+                if config.get("model_provider") in COPILOT_PROVIDER_IDS else None)
     catalog = build_catalog(
         provider_models, bundled, config.get("model_reasoning_effort"),
         discover_responses_bridges=discover,

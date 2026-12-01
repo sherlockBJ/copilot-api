@@ -100,21 +100,31 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(model["model_messages"], bundled()["models"][1]["model_messages"])
 
     def test_only_confirmed_copilot_bridges_are_added_to_native_models(self):
-        carbon = provider_model("gemini-4-carbon")
-        carbon["supported_endpoints"] = ["/chat/completions"]
-        other = provider_model("gemini-4-argon")
-        other["supported_endpoints"] = ["/chat/completions"]
+        chat_bridge_a = provider_model("bridged-chat-a")
+        chat_bridge_a["supported_endpoints"] = ["/chat/completions"]
+        chat_bridge_b = provider_model("bridged-chat-b")
+        chat_bridge_b["supported_endpoints"] = ["/chat/completions"]
+        messages_bridge = provider_model("bridged-messages")
+        messages_bridge["supported_endpoints"] = ["/v1/messages"]
+        unconfirmed = provider_model("unconfirmed-chat")
+        unconfirmed["supported_endpoints"] = ["/chat/completions"]
         native = provider_model("known-model")
+        v1_native = provider_model("v1-responses-model")
+        v1_native["supported_endpoints"] = ["/v1/responses"]
         baseline = sync.build_catalog([native], bundled())
 
-        for confirmed in (set(), {"gemini-4-carbon", "gemini-4-argon"}):
+        for confirmed, expected_bridged in (
+            (set(), []),
+            ({"bridged-chat-a", "bridged-chat-b", "bridged-messages"}, ["bridged-chat-a", "bridged-chat-b", "bridged-messages"]),
+        ):
             with self.subTest(confirmed=confirmed):
                 discover = Mock(return_value=confirmed)
                 result = sync.build_catalog(
-                    [carbon, native, other], bundled(), discover_responses_bridges=discover,
+                    [chat_bridge_a, native, chat_bridge_b, messages_bridge, unconfirmed, v1_native],
+                    bundled(), discover_responses_bridges=discover,
                 )
                 self.assertEqual(result["models"][0], baseline["models"][0])
-                expected = ["known-model"] + (["gemini-4-carbon"] if confirmed else [])
+                expected = ["known-model", "v1-responses-model"] + expected_bridged
                 self.assertEqual([model["slug"] for model in result["models"]], expected)
                 discover.assert_called_once_with()
 
@@ -135,10 +145,15 @@ class CatalogTests(unittest.TestCase):
     def test_copilot_catalog_uses_client_version_headers_and_visible_api_models(self):
         request = sync.urllib.request.Request(
             "http://127.0.0.1:4141/v1/models?provider=&client_version=0.1.0",
-            headers={"Authorization": "Bearer test", "User-Agent": "provider-client"},
+            headers={
+                "Authorization": "Bearer test",
+                "User-Agent": "provider-client",
+                "x-full-model-catalog": "false",
+            },
         )
         payload = {"models": [
             {"slug": "gemini-4-carbon", "visibility": "list", "supported_in_api": True},
+            {"slug": "gemini-4-neon", "visibility": "list", "supported_in_api": True},
             {"slug": "hidden", "visibility": "hide", "supported_in_api": True},
             {"slug": "not-api", "visibility": "list", "supported_in_api": False},
         ]}
@@ -146,12 +161,16 @@ class CatalogTests(unittest.TestCase):
         with patch.object(sync.subprocess, "run", return_value=version) as cli, patch.object(
             sync, "open_provider_url", return_value=io.BytesIO(json.dumps(payload).encode()),
         ) as opener:
-            self.assertEqual(sync.fetch_copilot_bridges(request, "codex"), {"gemini-4-carbon"})
+            self.assertEqual(
+                sync.fetch_copilot_bridges(request, "codex"),
+                {"gemini-4-carbon", "gemini-4-neon"},
+            )
         self.assertEqual(cli.call_args.args[0], ["codex", "--version"])
         sent = opener.call_args.args[0]
         self.assertEqual(sent.full_url, "http://127.0.0.1:4141/v1/models?provider=&client_version=0.170.0")
         self.assertEqual(sent.get_header("Authorization"), "Bearer test")
         self.assertEqual(sent.get_header("User-agent"), "codex_cli_rs/0.170.0")
+        self.assertEqual(sent.get_header("X-full-model-catalog"), "true")
 
     def test_provider_redirects_cannot_forward_credentials_to_another_origin(self):
         request = sync.urllib.request.Request(
@@ -270,7 +289,14 @@ class CatalogTests(unittest.TestCase):
         self.assertIsNone(result["default_reasoning_level"])
 
     def test_malformed_provider_metadata_is_reported_as_a_sync_failure(self):
-        cases = [("policy", []), ("supported_endpoints", 42), ("input_modalities", None)]
+        cases = [
+            ("policy", []),
+            ("supported_endpoints", 42),
+            ("supported_endpoints", [123]),
+            ("input_modalities", None),
+            ("id", ""),
+            ("id", ["invalid-id"]),
+        ]
         for field, value in cases:
             model = provider_model()
             model[field] = value
@@ -323,16 +349,19 @@ class PersistenceTests(unittest.TestCase):
         carbon = provider_model("gemini-4-carbon")
         carbon["supported_endpoints"] = ["/chat/completions"]
         provider = [provider_model("known-model"), carbon]
-        copilot_config = CONFIG.replace('"proxy"', '"copilot-api"').replace("providers.proxy]", "providers.copilot-api]")
         with patch.object(sync, "fetch_models", return_value=provider), patch.object(
             sync, "native", return_value=bundled(),
         ), patch.object(sync, "fetch_copilot_bridges", return_value={"gemini-4-carbon"}) as discover:
             sync.sync(self.config, self.output, "codex")
             discover.assert_not_called()
-            self.config.write_text(copilot_config)
-            catalog = sync.sync(self.config, self.output, "codex")
-            self.assertEqual([model["slug"] for model in catalog["models"]], ["known-model", "gemini-4-carbon"])
-            discover.assert_called_once()
+            for provider_id in ("copilot-api", "copilot_api"):
+                copilot_config = CONFIG.replace('"proxy"', f'"{provider_id}"').replace(
+                    "providers.proxy]", f"providers.{provider_id}]",
+                )
+                self.config.write_text(copilot_config)
+                catalog = sync.sync(self.config, self.output, "codex")
+                self.assertEqual([model["slug"] for model in catalog["models"]], ["known-model", "gemini-4-carbon"])
+            self.assertEqual(discover.call_count, 2)
             previous = self.output.read_bytes()
             discover.side_effect = OSError("bridge request failed")
             with self.assertRaises(OSError):

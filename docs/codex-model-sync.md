@@ -51,11 +51,12 @@ configuration. Use `command codex` to bypass the zsh function.
 - The helper reads `model_provider`, `base_url`, `query_params`, `env_key`,
   `http_headers`, and `env_http_headers` from your base user configuration.
 - Enabled chat models with tool calling are included when they advertise
-  `/responses`. For the `copilot-api` provider, the helper also includes
-  `gemini-4-carbon` when it advertises `/chat/completions` and the gateway's
-  Codex-specific catalog lists it as visible and API-supported. The helper
-  uses the installed Codex CLI version to query that catalog. Other Chat
-  Completions-only models and embeddings are excluded.
+  `/responses` (or `/v1/responses`). For the `copilot-api` (or `copilot_api`)
+  provider, chat models advertising `/chat/completions` or `/v1/messages` are
+  also included when the gateway's full Codex catalog (`X-Full-Model-Catalog:
+true`) lists them as visible and API-supported. The helper uses the installed
+  Codex CLI version to query that catalog. Unconfirmed non-Responses models and
+  embeddings are excluded.
 - Model IDs, display names, reasoning efforts, and input limits come from the
   provider. Codex coding instructions and local tool metadata come from its
   bundled catalog; unknown models use its generic coding template.
