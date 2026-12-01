@@ -30,8 +30,14 @@ class SyncError(Exception):
 
 
 EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
-RESPONSES_ENDPOINTS = {"/responses", "/v1/responses"}
-COPILOT_BRIDGED_ENDPOINTS = {"/chat/completions", "/v1/chat/completions", "/messages", "/v1/messages"}
+COPILOT_BRIDGED_ENDPOINTS = {
+    "/chat/completions",
+    "/v1/chat/completions",
+    "/messages",
+    "/v1/messages",
+    "/v1/responses",
+    "ws:/responses",
+}
 COPILOT_PROVIDER_IDS = {"copilot-api", "copilot_api"}
 SHELL_BEGIN = "# >>> codex provider model sync >>>"
 SHELL_END = "# <<< codex provider model sync <<<"
@@ -198,7 +204,7 @@ def build_catalog(provider_models, bundled, configured_effort=None, *, discover_
             continue
         if not isinstance(model_id, str) or not model_id.strip():
             raise SyncError("Provider returned an empty or duplicate model ID.")
-        uses_bridge = not any(endpoint in RESPONSES_ENDPOINTS for endpoint in endpoints)
+        uses_bridge = "/responses" not in endpoints
         if uses_bridge:
             if (discover_responses_bridges is None
                     or not any(endpoint in COPILOT_BRIDGED_ENDPOINTS for endpoint in endpoints)):
@@ -210,17 +216,29 @@ def build_catalog(provider_models, bundled, configured_effort=None, *, discover_
         if model_id in seen:
             raise SyncError("Provider returned an empty or duplicate model ID.")
         seen.add(model_id)
-        model = copy.deepcopy(templates.get(model_id, fallback))
-        if model_id not in templates:
+        template_id = (
+            model_id if model_id in templates
+            else model_id.removeprefix("codex/") if model_id.startswith("codex/")
+            else model_id
+        )
+        template = templates.get(template_id)
+        model = copy.deepcopy(template if template is not None else fallback)
+        if template is None:
             # Keep Codex's generic coding instructions, without claiming another model's identity.
             model.pop("model_messages", None)
             instructions = fallback["base_instructions"]
             model["base_instructions"] = "You are Codex, a coding agent. " + instructions.partition(". ")[2]
+        display_name = (
+            (raw.get("display_name") or raw.get("name") or model_id)
+            if "/" in model_id
+            else (raw.get("name") or raw.get("display_name") or model_id)
+        )
+        visibility = "hide" if template is not None and template.get("visibility") == "hide" else "list"
         model.update(
             slug=model_id,
-            display_name=raw.get("name") or raw.get("display_name") or model_id,
+            display_name=display_name,
             description=f"{raw.get('vendor', 'Provider')} model from the configured Responses provider.",
-            visibility="list",
+            visibility=visibility,
             supported_in_api=True,
             upgrade=None,
             availability_nux=None,
@@ -261,7 +279,7 @@ def build_catalog(provider_models, bundled, configured_effort=None, *, discover_
         else:
             result.append(model)
     result.extend(bridged)
-    if not result:
+    if not any(model.get("visibility") == "list" for model in result):
         raise SyncError("Provider returned no selectable Responses models with tool calling.")
     for priority, model in enumerate(result):
         model["priority"] = priority

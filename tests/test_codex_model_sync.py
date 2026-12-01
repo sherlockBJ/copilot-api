@@ -36,7 +36,9 @@ def bundled():
     }
     known = copy.deepcopy(generic)
     known.update(slug="known-model", tool_mode="code_mode_only")
-    return {"models": [generic, known]}
+    hidden = copy.deepcopy(known)
+    hidden.update(slug="codex-auto-review", visibility="hide")
+    return {"models": [generic, known, hidden]}
 
 
 def provider_model(model_id="new-model"):
@@ -99,6 +101,18 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(model["tool_mode"], "code_mode_only")
         self.assertEqual(model["model_messages"], bundled()["models"][1]["model_messages"])
 
+    def test_hidden_bundled_templates_stay_hidden_and_cannot_be_only_models(self):
+        hidden_only = [provider_model("codex-auto-review")]
+        with self.assertRaises(sync.SyncError):
+            sync.build_catalog(hidden_only, bundled())
+        models = sync.build_catalog(
+            [provider_model("known-model"), provider_model("codex-auto-review")], bundled(),
+        )["models"]
+        self.assertEqual([(m["slug"], m["visibility"]) for m in models], [
+            ("known-model", "list"),
+            ("codex-auto-review", "hide"),
+        ])
+
     def test_only_confirmed_copilot_bridges_are_added_to_native_models(self):
         chat_bridge_a = provider_model("bridged-chat-a")
         chat_bridge_a["supported_endpoints"] = ["/chat/completions"]
@@ -106,27 +120,55 @@ class CatalogTests(unittest.TestCase):
         chat_bridge_b["supported_endpoints"] = ["/chat/completions"]
         messages_bridge = provider_model("bridged-messages")
         messages_bridge["supported_endpoints"] = ["/v1/messages"]
+        ws_bridge = provider_model("bridged-ws-responses")
+        ws_bridge["supported_endpoints"] = ["ws:/responses"]
+        codex_visible = provider_model("codex/known-model")
+        codex_visible["display_name"] = "Provider model (codex)"
+        codex_visible["supported_endpoints"] = ["/v1/messages", "/v1/responses"]
+        codex_hidden = provider_model("codex/codex-auto-review")
+        codex_hidden["supported_endpoints"] = ["/v1/messages", "/v1/responses"]
+        codex_excluded = provider_model("codex/excluded-by-selection")
+        codex_excluded["supported_endpoints"] = ["/v1/messages", "/v1/responses"]
         unconfirmed = provider_model("unconfirmed-chat")
         unconfirmed["supported_endpoints"] = ["/chat/completions"]
         native = provider_model("known-model")
-        v1_native = provider_model("v1-responses-model")
-        v1_native["supported_endpoints"] = ["/v1/responses"]
         baseline = sync.build_catalog([native], bundled())
+        candidates = [
+            chat_bridge_a,
+            native,
+            chat_bridge_b,
+            messages_bridge,
+            ws_bridge,
+            codex_visible,
+            codex_hidden,
+            codex_excluded,
+            unconfirmed,
+        ]
+        # Without gateway confirmation (non-Copilot provider), none of the bridged or /v1/responses entries leak.
+        self.assertEqual([m["slug"] for m in sync.build_catalog(candidates, bundled())["models"]], ["known-model"])
 
         for confirmed, expected_bridged in (
             (set(), []),
-            ({"bridged-chat-a", "bridged-chat-b", "bridged-messages"}, ["bridged-chat-a", "bridged-chat-b", "bridged-messages"]),
+            (
+                {"bridged-chat-a", "bridged-chat-b", "bridged-messages", "bridged-ws-responses", "codex/known-model"},
+                ["bridged-chat-a", "bridged-chat-b", "bridged-messages", "bridged-ws-responses", "codex/known-model"],
+            ),
         ):
             with self.subTest(confirmed=confirmed):
                 discover = Mock(return_value=confirmed)
                 result = sync.build_catalog(
-                    [chat_bridge_a, native, chat_bridge_b, messages_bridge, unconfirmed, v1_native],
+                    candidates,
                     bundled(), discover_responses_bridges=discover,
                 )
                 self.assertEqual(result["models"][0], baseline["models"][0])
-                expected = ["known-model", "v1-responses-model"] + expected_bridged
+                expected = ["known-model"] + expected_bridged
                 self.assertEqual([model["slug"] for model in result["models"]], expected)
                 discover.assert_called_once_with()
+                if confirmed:
+                    codex_alias = next(m for m in result["models"] if m["slug"] == "codex/known-model")
+                    self.assertEqual(codex_alias["tool_mode"], "code_mode_only")
+                    self.assertEqual(codex_alias["model_messages"], bundled()["models"][1]["model_messages"])
+                    self.assertEqual(codex_alias["display_name"], "Provider model (codex)")
 
     def test_disabled_non_tool_and_native_models_do_not_trigger_bridge_discovery(self):
         native = provider_model("gemini-4-carbon")
