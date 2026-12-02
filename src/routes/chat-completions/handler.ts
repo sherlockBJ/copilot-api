@@ -3,7 +3,7 @@ import type { Context } from "hono"
 
 import { streamSSE, type SSEMessage } from "hono/streaming"
 
-import { limitChatCompletionsPromptImages } from "~/lib/chat-completions-images"
+import { fitChatCompletionsPayloadToRequestLimits } from "~/lib/chat-completions-images"
 import { resolveMappedModel } from "~/lib/config"
 import { recordChatCompletionFirstToken } from "~/lib/first-token"
 import { createHandlerLogger, debugJson } from "~/lib/logger"
@@ -75,13 +75,28 @@ export async function handleCompletion(c: Context) {
 
   const maxPromptImages =
     selectedModel?.capabilities.limits.vision?.max_prompt_images
-  const omittedImageCount = limitChatCompletionsPromptImages(
-    payload,
+  const maxPromptImageSize =
+    selectedModel?.capabilities.limits.vision?.max_prompt_image_size
+  const trimSummary = fitChatCompletionsPayloadToRequestLimits(payload, {
+    maxPromptImageSize,
     maxPromptImages,
-  )
-  if (omittedImageCount > 0) {
+  })
+  if (trimSummary.omittedOversizedImages > 0) {
     logger.warn(
-      `Omitted ${omittedImageCount} earlier prompt image(s) to stay within max_prompt_images=${maxPromptImages} for model ${payload.model}`,
+      `Omitted ${trimSummary.omittedOversizedImages} oversized prompt image(s) exceeding max_prompt_image_size=${maxPromptImageSize} for model ${payload.model}`,
+    )
+  }
+  if (trimSummary.omittedExcessImages > 0) {
+    logger.warn(
+      `Omitted ${trimSummary.omittedExcessImages} earlier prompt image(s) to stay within max_prompt_images=${maxPromptImages} for model ${payload.model}`,
+    )
+  }
+  if (
+    trimSummary.omittedBudgetAttachments > 0
+    || trimSummary.truncatedMessages > 0
+  ) {
+    logger.warn(
+      `Trimmed Chat Completions request for model ${payload.model} to ${trimSummary.finalRequestBytes} bytes (omittedAttachments=${trimSummary.omittedBudgetAttachments}, truncatedMessages=${trimSummary.truncatedMessages})`,
     )
   }
 

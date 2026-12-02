@@ -7,7 +7,10 @@ import type { CompactType } from "~/lib/compact"
 import type { SubagentMarker } from "~/lib/subagent"
 import type { Model } from "~/lib/types/models"
 
-import { limitChatCompletionsPromptImages } from "~/lib/chat-completions-images"
+import {
+  fitChatCompletionsPayloadToRequestLimits,
+  type ChatCompletionsPayloadTrimSummary,
+} from "~/lib/chat-completions-images"
 import { getRawProviderConfig } from "~/lib/config"
 import {
   recordAnthropicFirstToken,
@@ -136,15 +139,16 @@ export const handleWithChatCompletions = async (
     reasoningEffortSupport:
       selectedModel?.capabilities.supports.reasoning_effort,
   })
-  const omittedImageCount = prepareCopilotChatCompletionsPayload(
+  const trimSummary = prepareCopilotChatCompletionsPayloadWithSummary(
     openAIPayload,
     selectedModel,
   )
-  if (omittedImageCount > 0) {
-    logger.warn(
-      `Omitted ${omittedImageCount} earlier prompt image(s) to stay within max_prompt_images=${selectedModel?.capabilities.limits.vision?.max_prompt_images} for model ${openAIPayload.model}`,
-    )
-  }
+  logChatCompletionsPayloadTrimSummary(
+    logger,
+    openAIPayload.model,
+    selectedModel,
+    trimSummary,
+  )
   const recordUsage = createCopilotUsageRecorder({
     endpoint: options.usageEndpoint ?? "chat_completions",
     fallbackSessionId: sessionId,
@@ -501,13 +505,56 @@ export const handleWithMessagesApi = async (
 export const prepareCopilotChatCompletionsPayload = (
   payload: ChatCompletionsPayload,
   selectedModel?: Model,
+  maxRequestBytes?: number,
 ): number => {
-  const omittedImageCount = limitChatCompletionsPromptImages(
+  const summary = prepareCopilotChatCompletionsPayloadWithSummary(
     payload,
-    selectedModel?.capabilities.limits.vision?.max_prompt_images,
+    selectedModel,
+    maxRequestBytes,
   )
+  return (
+    summary.omittedOversizedImages
+    + summary.omittedExcessImages
+    + summary.omittedBudgetAttachments
+  )
+}
+
+const prepareCopilotChatCompletionsPayloadWithSummary = (
+  payload: ChatCompletionsPayload,
+  selectedModel?: Model,
+  maxRequestBytes?: number,
+): ChatCompletionsPayloadTrimSummary => {
   applyCopilotContextCache(payload)
-  return omittedImageCount
+  return fitChatCompletionsPayloadToRequestLimits(payload, {
+    maxPromptImageSize:
+      selectedModel?.capabilities.limits.vision?.max_prompt_image_size,
+    maxPromptImages:
+      selectedModel?.capabilities.limits.vision?.max_prompt_images,
+    maxRequestBytes,
+  })
+}
+
+const logChatCompletionsPayloadTrimSummary = (
+  logger: ConsolaInstance,
+  modelId: string,
+  selectedModel: Model | undefined,
+  summary: ChatCompletionsPayloadTrimSummary,
+): void => {
+  if (summary.omittedOversizedImages > 0) {
+    logger.warn(
+      `Omitted ${summary.omittedOversizedImages} oversized prompt image(s) exceeding max_prompt_image_size=${selectedModel?.capabilities.limits.vision?.max_prompt_image_size} for model ${modelId}`,
+    )
+  }
+  if (summary.omittedExcessImages > 0) {
+    logger.warn(
+      `Omitted ${summary.omittedExcessImages} earlier prompt image(s) to stay within max_prompt_images=${selectedModel?.capabilities.limits.vision?.max_prompt_images} for model ${modelId}`,
+    )
+  }
+  if (summary.omittedBudgetAttachments > 0 || summary.truncatedMessages > 0) {
+    logger.warn(
+      `Trimmed Chat Completions request for model ${modelId} to ${summary.finalRequestBytes} bytes (omittedAttachments=${summary.omittedBudgetAttachments}, truncatedMessages=${summary.truncatedMessages})`,
+    )
+  }
 }
 
 const applyCopilotContextCache = (payload: ChatCompletionsPayload): void => {

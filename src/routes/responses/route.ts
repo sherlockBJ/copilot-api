@@ -1,6 +1,6 @@
 import { Hono } from "hono"
 
-import { forwardError } from "~/lib/error"
+import { forwardResponsesError } from "~/lib/error"
 import { zstdDecompressionMiddleware } from "~/lib/zstd-request"
 
 import { handleResponses } from "./handler"
@@ -13,6 +13,6 @@ responsesRoutes.post("/", async (c) => {
   try {
     return await handleResponses(c)
   } catch (error) {
-    return await forwardError(c, error)
+    return await forwardResponsesError(c, error)
   }
 })
