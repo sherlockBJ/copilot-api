@@ -485,6 +485,76 @@ describe("fitChatCompletionsPayloadToRequestLimits", () => {
     })
   })
 
+  test("preserves latest real user prompt and short/placeholder messages during tool-continuation truncation", () => {
+    const oversizedImageUrl = `data:image/png;base64,${Buffer.alloc(1024, 5).toString("base64")}`
+    const userPrompt =
+      "Please inspect the verbose build output from exec_command and tell me which module failed to compile on arm64."
+    const shortToolResult =
+      '{"status":"ok","checkedFiles":12,"summary":"preliminary check passed cleanly"}'
+
+    const payload: ChatCompletionsPayload = {
+      model: "gemini-4-carbon",
+      messages: [
+        { role: "system", content: "You are Codex." },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Tool result for call_img:" },
+            { type: "image_url", image_url: { url: oversizedImageUrl } },
+          ],
+        },
+        { role: "user", content: userPrompt },
+        {
+          role: "assistant",
+          content: "Running checks...",
+          tool_calls: [
+            {
+              id: "call_short",
+              type: "function",
+              function: { name: "check_env", arguments: "{}" },
+            },
+            {
+              id: "call_huge",
+              type: "function",
+              function: { name: "exec_command", arguments: '{"cmd":"make"}' },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          tool_call_id: "call_short",
+          content: shortToolResult,
+        },
+        {
+          role: "tool",
+          tool_call_id: "call_huge",
+          content: "BUILD_LOG_LINE\n".repeat(400_000) + "FINAL_ARM64_ERROR",
+        },
+      ],
+    }
+
+    const summary = fitChatCompletionsPayloadToRequestLimits(payload, {
+      maxPromptImageSize: 512,
+      maxPromptImages: 10,
+      maxRequestBytes: COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
+    })
+
+    expect(summary.omittedOversizedImages).toBe(1)
+    expect(summary.truncatedMessages).toBe(1)
+    expect(summary.finalRequestBytes).toBeLessThanOrEqual(
+      COPILOT_CHAT_COMPLETIONS_MAX_REQUEST_BYTES,
+    )
+    // Latest real user prompt must remain completely untouched.
+    expect(payload.messages[2].content).toBe(userPrompt)
+    // Oversized image diagnostic placeholder and short tool output (<= 844 chars) stay intact in Pass 1.
+    expect((payload.messages[1].content as Array<ContentPart>)[1]).toEqual({
+      type: "text",
+      text: "[omitted image: image size (1024 bytes) exceeds model gemini-4-carbon limit of 512 bytes]",
+    })
+    expect(payload.messages[4].content).toBe(shortToolResult)
+    expect(payload.messages[5].content).toContain("FINAL_ARM64_ERROR")
+  })
+
   test("tolerates malformed untrusted image_url, text, and null message/part entries without throwing", () => {
     const malformedPayload = {
       model: "gemini-4-carbon",

@@ -385,6 +385,7 @@ const selectTextTruncationCandidateIndices = (
   messages: Array<Message>,
 ): Array<number> => {
   const activeTailStart = findActiveTailStartIndex(messages)
+  const latestRealUserIndex = findLatestRealUserIndex(messages)
   const earlierToolIndices: Array<number> = []
   const earlierConversationalIndices: Array<number> = []
   const activeToolIndices: Array<number> = []
@@ -393,7 +394,11 @@ const selectTextTruncationCandidateIndices = (
     if (!isObjectRecord(message)) {
       continue
     }
-    if (message.role === "system" || message.role === "developer") {
+    if (
+      message.role === "system"
+      || message.role === "developer"
+      || index === latestRealUserIndex
+    ) {
       continue
     }
 
@@ -412,8 +417,8 @@ const selectTextTruncationCandidateIndices = (
 
   return [
     ...earlierToolIndices,
-    ...earlierConversationalIndices,
     ...activeToolIndices,
+    ...earlierConversationalIndices,
   ]
 }
 
@@ -424,11 +429,7 @@ const findActiveTailStartIndex = (messages: Array<Message>): number => {
 
   const lastIndex = messages.length - 1
   const lastMessage = messages[lastIndex]
-  if (
-    isObjectRecord(lastMessage)
-    && lastMessage.role === "user"
-    && !isMovedToolResultUserMessage(lastMessage)
-  ) {
+  if (isRealUserMessage(lastMessage)) {
     return lastIndex
   }
 
@@ -441,6 +442,21 @@ const findActiveTailStartIndex = (messages: Array<Message>): number => {
 
   return lastIndex
 }
+
+const findLatestRealUserIndex = (messages: Array<Message>): number => {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    if (isRealUserMessage(messages[index])) {
+      return index
+    }
+  }
+
+  return -1
+}
+
+const isRealUserMessage = (message: Message): boolean =>
+  isObjectRecord(message)
+  && message.role === "user"
+  && !isMovedToolResultUserMessage(message)
 
 const isMovedToolResultUserMessage = (message: Message): boolean => {
   if (
@@ -525,23 +541,28 @@ const shrinkTextForBudget = (
     return null
   }
 
-  if (
-    allowPreview
-    && text.length
-      > TRUNCATED_TEXT_HEAD_CHARS
+  if (allowPreview) {
+    if (
+      text.length
+      <= TRUNCATED_TEXT_HEAD_CHARS
         + TRUNCATED_TEXT_TAIL_CHARS
         + TRUNCATED_TEXT_ELLIPSIS.length
-  ) {
+    ) {
+      return null
+    }
+
     const previewText =
       sliceSafeUtf16Head(text, TRUNCATED_TEXT_HEAD_CHARS)
       + TRUNCATED_TEXT_ELLIPSIS
       + sliceSafeUtf16Tail(text, TRUNCATED_TEXT_TAIL_CHARS)
     const previewBytes = getJsonUtf8Bytes(previewText)
-    if (previewBytes < originalBytes) {
-      return {
-        nextText: previewText,
-        savedBytes: originalBytes - previewBytes,
-      }
+    if (previewBytes >= originalBytes) {
+      return null
+    }
+
+    return {
+      nextText: previewText,
+      savedBytes: originalBytes - previewBytes,
     }
   }
 
